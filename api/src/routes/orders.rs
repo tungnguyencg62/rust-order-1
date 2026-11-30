@@ -1,4 +1,9 @@
-use axum::{Json, Router, extract::State, http::HeaderMap, routing::post};
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::HeaderMap,
+    routing::{get, post},
+};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -15,7 +20,9 @@ use crate::{
 };
 
 pub fn router() -> Router<AppState> {
-    Router::new().route("/v1/orders", post(create_order))
+    Router::new()
+        .route("/v1/orders", post(create_order))
+        .route("/v1/orders/{order_id}", get(get_order))
 }
 
 #[derive(Deserialize)]
@@ -44,6 +51,27 @@ struct OrderResponse {
     total_cents: i32,
     items: Vec<OrderItemResponse>,
     created_at: chrono::DateTime<chrono::Utc>,
+}
+
+fn build_order_response(
+    order: repository::order::Order,
+    items: Vec<repository::order::OrderItem>,
+) -> OrderResponse {
+    OrderResponse {
+        id: order.id,
+        status: order.status,
+        total_cents: order.total_cents,
+        items: items
+            .into_iter()
+            .map(|item| OrderItemResponse {
+                product_id: item.product_id,
+                product_name: item.product_name,
+                unit_price_cents: item.unit_price_cents,
+                quantity: item.quantity,
+            })
+            .collect(),
+        created_at: order.created_at,
+    }
 }
 
 async fn create_order(
@@ -78,22 +106,20 @@ async fn create_order(
     } else {
         StatusCode::OK
     };
-    let response = OrderResponse {
-        id: new_order.id,
-        status: new_order.status,
-        total_cents: new_order.total_cents,
-        items: new_items
-            .into_iter()
-            .map(|item| OrderItemResponse {
-                product_id: item.product_id,
-                product_name: item.product_name,
-                unit_price_cents: item.unit_price_cents,
-                quantity: item.quantity,
-            })
-            .collect(),
-        created_at: new_order.created_at,
-    };
+    let response = build_order_response(new_order, new_items);
     Ok((status, Json(response)))
+}
+
+async fn get_order(
+    State(state): State<AppState>,
+    AuthUser { claims, .. }: AuthUser,
+    Path(order_id): Path<Uuid>,
+) -> Result<Json<OrderResponse>, AppError> {
+    let (order, items) = repository::order::find_by_id(&state.db, order_id)
+        .await?
+        .filter(|(order, _)| order.customer_id == claims.sub)
+        .ok_or_else(|| AppError::NotFound("đơn hàng không tồn tại".to_string()))?;
+    Ok(Json(build_order_response(order, items)))
 }
 
 #[cfg(test)]
@@ -229,5 +255,101 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 1);
+    }
+    #[sqlx::test]
+    async fn get_order_requires_authentication(pool: PgPool) {
+        let app = crate::routes::router(test_state(pool).await);
+        let request = axum::http::Request::builder()
+            .uri(format!("/v1/orders/{}", Uuid::new_v4()))
+            .body(Body::empty())
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[sqlx::test]
+    async fn get_order_succeeds_for_owner(pool: PgPool) {
+        let product_id = seed_product(&pool, "Phở bò", 50_000).await;
+        let app = crate::routes::router(test_state(pool).await);
+        let email = unique_test_email("test-get-order-owner");
+        let token = signup_and_login(&email, "TestPassword123!").await;
+
+        let create_request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/orders")
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                serde_json::json!({ "items": [{ "product_id": product_id, "quantity": 1 }] })
+                    .to_string(),
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(create_request).await.unwrap();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let created: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let order_id = created["id"].as_str().unwrap();
+
+        let get_request = axum::http::Request::builder()
+            .uri(format!("/v1/orders/{order_id}"))
+            .header("Authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(get_request).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[sqlx::test]
+    async fn get_order_returns_identical_404_for_missing_and_not_owned(pool: PgPool) {
+        let product_id = seed_product(&pool, "Phở bò", 50_000).await;
+        let app = crate::routes::router(test_state(pool).await);
+
+        let owner_email = unique_test_email("test-get-order-owner2");
+        let owner_token = signup_and_login(&owner_email, "TestPassword123!").await;
+        let stranger_email = unique_test_email("test-get-order-stranger");
+        let stranger_token = signup_and_login(&stranger_email, "TestPassword123!").await;
+
+        let create_request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/orders")
+            .header("Authorization", format!("Bearer {owner_token}"))
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                serde_json::json!({ "items": [{ "product_id": product_id, "quantity": 1 }] })
+                    .to_string(),
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(create_request).await.unwrap();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let created: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let real_order_id = created["id"].as_str().unwrap().to_string();
+
+        // Trường hợp 1: đơn có thật, nhưng không phải của stranger
+        let not_owned_request = axum::http::Request::builder()
+            .uri(format!("/v1/orders/{real_order_id}"))
+            .header("Authorization", format!("Bearer {stranger_token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(not_owned_request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let not_owned_body = response.into_body().collect().await.unwrap().to_bytes();
+
+        // Trường hợp 2: đơn hoàn toàn không tồn tại, cùng stranger
+        let missing_request = axum::http::Request::builder()
+            .uri(format!("/v1/orders/{}", Uuid::new_v4()))
+            .header("Authorization", format!("Bearer {stranger_token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(missing_request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let missing_body = response.into_body().collect().await.unwrap().to_bytes();
+
+        assert_eq!(
+            not_owned_body, missing_body,
+            "response của 'không phải chủ' và 'không tồn tại' phải giống hệt nhau từng byte"
+        );
     }
 }

@@ -134,29 +134,6 @@ async fn find_order_id_by_key(pool: &PgPool, key: &str) -> Result<Option<Uuid>, 
     Ok(order_id)
 }
 
-async fn fetch_order_with_items(
-    pool: &PgPool,
-    order_id: Uuid,
-) -> Result<(Order, Vec<OrderItem>), AppError> {
-    let order = sqlx::query_as(
-        "SELECT id, customer_id, status, total_cents, created_at, updated_at 
-    FROM orders WHERE id = $1",
-    )
-    .bind(order_id)
-    .fetch_one(pool)
-    .await?;
-
-    let items = sqlx::query_as(
-        "SELECT id, order_id, product_id, product_name, unit_price_cents, quantity 
-        FROM order_items WHERE order_id = $1 ORDER BY id",
-    )
-    .bind(order_id)
-    .fetch_all(pool)
-    .await?;
-
-    Ok((order, items))
-}
-
 pub async fn create_or_get_by_idempotency_key(
     pool: &PgPool,
     customer_id: Uuid,
@@ -164,7 +141,9 @@ pub async fn create_or_get_by_idempotency_key(
     items: &[NewOrderItem],
 ) -> Result<(Order, Vec<OrderItem>, bool), AppError> {
     if let Some(order_id) = find_order_id_by_key(pool, idempotency_key).await? {
-        let (order, order_items) = fetch_order_with_items(pool, order_id).await?;
+        let (order, order_items) = find_by_id(pool, order_id).await?.ok_or_else(|| {
+            AppError::Internal("order tham chiếu bởi idempotency key không tồn tại".to_string())
+        })?;
         return Ok((order, order_items, false));
     }
 
@@ -189,12 +168,40 @@ pub async fn create_or_get_by_idempotency_key(
             .ok_or_else(|| {
                 AppError::Internal("idempotency key biến mất ngay sau khi xung đột".to_string())
             })?;
-        let (winning_order, winning_items) = fetch_order_with_items(pool, winning_order_id).await?;
+        let (winning_order, winning_items) =
+            find_by_id(pool, winning_order_id).await?.ok_or_else(|| {
+                AppError::Internal("order của người thắng cuộc đua không tồn tại".to_string())
+            })?;
         return Ok((winning_order, winning_items, false));
     }
     tx.commit().await?;
 
     Ok((order, order_items, true))
+}
+
+pub async fn find_by_id(
+    pool: &PgPool,
+    orider_id: Uuid,
+) -> Result<Option<(Order, Vec<OrderItem>)>, AppError> {
+    let order: Option<Order> = sqlx::query_as(
+        "SELECT id, customer_id, status, total_cents, created_at, updated_at
+    FROM orders WHERE id = $1",
+    )
+    .bind(orider_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some(order) = order else {
+        return Ok(None);
+    };
+    let items = sqlx::query_as(
+        "SELECT id, order_id, product_id, product_name, unit_price_cents, quantity
+         FROM order_items WHERE order_id = $1 ORDER BY id",
+    )
+    .bind(orider_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(Some((order, items)))
 }
 
 #[cfg(test)]
@@ -495,5 +502,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 1);
+    }
+    #[sqlx::test]
+    async fn find_by_id_returns_none_for_nonexistent_order(pool: PgPool) {
+        assert!(find_by_id(&pool, Uuid::new_v4()).await.unwrap().is_none());
+    }
+
+    #[sqlx::test]
+    async fn find_by_id_returns_order_with_items(pool: PgPool) {
+        let customer_id = seed_customer(&pool).await;
+        let product_id = seed_product(&pool, "Phở bò", 50_000).await;
+
+        let (created, _) = create(
+            &pool,
+            customer_id,
+            &[NewOrderItem {
+                product_id,
+                quantity: 2,
+            }],
+        )
+        .await
+        .unwrap();
+
+        let (found, items) = find_by_id(&pool, created.id).await.unwrap().unwrap();
+
+        assert_eq!(found.id, created.id);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].quantity, 2);
     }
 }
