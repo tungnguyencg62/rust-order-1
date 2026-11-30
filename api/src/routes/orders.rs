@@ -1,4 +1,4 @@
-use axum::{Json, Router, extract::State, routing::post};
+use axum::{Json, Router, extract::State, http::HeaderMap, routing::post};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -49,8 +49,15 @@ struct OrderResponse {
 async fn create_order(
     State(state): State<AppState>,
     AuthUser { claims, .. }: AuthUser,
+    headers: HeaderMap,
     Json(body): Json<CreateOrderRequest>,
 ) -> Result<(StatusCode, Json<OrderResponse>), AppError> {
+    let idempotency_key = headers
+        .get("Idempotency-Key")
+        .ok_or_else(|| AppError::BadRequest("thiếu header Idempotency-Key".to_string()))?
+        .to_str()
+        .map_err(|_| AppError::BadRequest("header Idempotency-Key không hợp lệ".to_string()))?;
+
     repository::profile::ensure_exists(&state.db, claims.sub).await?;
 
     let items: Vec<NewOrderItem> = body
@@ -62,7 +69,15 @@ async fn create_order(
         })
         .collect();
 
-    let (new_order, new_items) = order::create(&state.db, claims.sub, &items).await?;
+    let (new_order, new_items, created) =
+        order::create_or_get_by_idempotency_key(&state.db, claims.sub, idempotency_key, &items)
+            .await?;
+
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
     let response = OrderResponse {
         id: new_order.id,
         status: new_order.status,
@@ -78,7 +93,7 @@ async fn create_order(
             .collect(),
         created_at: new_order.created_at,
     };
-    Ok((StatusCode::CREATED, Json(response)))
+    Ok((status, Json(response)))
 }
 
 #[cfg(test)]
@@ -126,6 +141,7 @@ mod tests {
             .uri("/v1/orders")
             .header("Authorization", format!("Bearer {token}"))
             .header("Content-Type", "application/json")
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
             .body(Body::from(payload.to_string()))
             .unwrap();
 
@@ -149,10 +165,69 @@ mod tests {
             .uri("/v1/orders")
             .header("Authorization", format!("Bearer {token}"))
             .header("Content-Type", "application/json")
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
             .body(Body::from(r#"{"items":[]}"#))
             .unwrap();
 
         let response = app.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    #[sqlx::test]
+    async fn create_order_requires_idempotency_key(pool: PgPool) {
+        let app = crate::routes::router(test_state(pool).await);
+        let email = unique_test_email("test-order-no-idem");
+        let token = signup_and_login(&email, "TestPassword123!").await;
+
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/orders")
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/json")
+            .body(Body::from(r#"{"items":[]}"#))
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[sqlx::test]
+    async fn create_order_is_idempotent_across_retries(pool: PgPool) {
+        let product_id = seed_product(&pool, "Phở bò", 50_000).await;
+        let app = crate::routes::router(test_state(pool.clone()).await);
+        let email = unique_test_email("test-order-idem");
+        let token = signup_and_login(&email, "TestPassword123!").await;
+        let idempotency_key = Uuid::new_v4().to_string();
+
+        let make_request = || {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/orders")
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Idempotency-Key", &idempotency_key)
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "items": [{ "product_id": product_id, "quantity": 1 }] })
+                        .to_string(),
+                ))
+                .unwrap()
+        };
+
+        let response = app.clone().oneshot(make_request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let first: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+        let response = app.oneshot(make_request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let second: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+        assert_eq!(first["id"], second["id"]);
+
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM orders")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
     }
 }

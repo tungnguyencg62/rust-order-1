@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::{error::AppError, order_status::OrderStatus};
@@ -34,13 +34,25 @@ pub async fn create(
     customer_id: Uuid,
     items: &[NewOrderItem],
 ) -> Result<(Order, Vec<OrderItem>), AppError> {
+    let mut tx = pool.begin().await?;
+
+    let result = create_within_tx(&mut tx, customer_id, items).await?;
+
+    tx.commit().await?;
+
+    Ok(result)
+}
+
+async fn create_within_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    customer_id: Uuid,
+    items: &[NewOrderItem],
+) -> Result<(Order, Vec<OrderItem>), AppError> {
     if items.is_empty() {
         return Err(AppError::BadRequest(
             "đơn hàng phải có ít nhất một món".to_string(),
         ));
     }
-
-    let mut tx = pool.begin().await?;
 
     let mut staged = Vec::with_capacity(items.len());
     let mut total_cents: i64 = 0;
@@ -57,7 +69,7 @@ pub async fn create(
             "SELECT name, price_cents FROM products WHERE id = $1 AND is_active = true FOR UPDATE",
         )
         .bind(item.product_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
 
         let (name, price_cents) = row.ok_or_else(|| {
@@ -81,7 +93,7 @@ pub async fn create(
     )
     .bind(customer_id)
     .bind(total_cents)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
 
     let mut order_items = Vec::with_capacity(staged.len());
@@ -97,7 +109,7 @@ pub async fn create(
         .bind(name)
         .bind(price_cents)
         .bind(quantity)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
 
         order_items.push(inserted);
@@ -108,12 +120,81 @@ pub async fn create(
     VALUES ($1, NULL, 'pending')",
     )
     .bind(order.id)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
 
+    Ok((order, order_items))
+}
+
+async fn find_order_id_by_key(pool: &PgPool, key: &str) -> Result<Option<Uuid>, AppError> {
+    let order_id = sqlx::query_scalar("SELECT order_id FROM idempotency_keys WHERE key = $1")
+        .bind(key)
+        .fetch_optional(pool)
+        .await?;
+    Ok(order_id)
+}
+
+async fn fetch_order_with_items(
+    pool: &PgPool,
+    order_id: Uuid,
+) -> Result<(Order, Vec<OrderItem>), AppError> {
+    let order = sqlx::query_as(
+        "SELECT id, customer_id, status, total_cents, created_at, updated_at 
+    FROM orders WHERE id = $1",
+    )
+    .bind(order_id)
+    .fetch_one(pool)
+    .await?;
+
+    let items = sqlx::query_as(
+        "SELECT id, order_id, product_id, product_name, unit_price_cents, quantity 
+        FROM order_items WHERE order_id = $1 ORDER BY id",
+    )
+    .bind(order_id)
+    .fetch_all(pool)
+    .await?;
+
+    Ok((order, items))
+}
+
+pub async fn create_or_get_by_idempotency_key(
+    pool: &PgPool,
+    customer_id: Uuid,
+    idempotency_key: &str,
+    items: &[NewOrderItem],
+) -> Result<(Order, Vec<OrderItem>, bool), AppError> {
+    if let Some(order_id) = find_order_id_by_key(pool, idempotency_key).await? {
+        let (order, order_items) = fetch_order_with_items(pool, order_id).await?;
+        return Ok((order, order_items, false));
+    }
+
+    let mut tx = pool.begin().await?;
+
+    let (order, order_items) = create_within_tx(&mut tx, customer_id, items).await?;
+
+    let claimed: Option<Uuid> = sqlx::query_scalar(
+        "INSERT INTO idempotency_keys (key, order_id) VALUES ($1, $2)
+         ON CONFLICT (key) DO NOTHING RETURNING order_id",
+    )
+    .bind(idempotency_key)
+    .bind(order.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    if claimed.is_none() {
+        drop(tx);
+
+        let winning_order_id = find_order_id_by_key(pool, idempotency_key)
+            .await?
+            .ok_or_else(|| {
+                AppError::Internal("idempotency key biến mất ngay sau khi xung đột".to_string())
+            })?;
+        let (winning_order, winning_items) = fetch_order_with_items(pool, winning_order_id).await?;
+        return Ok((winning_order, winning_items, false));
+    }
     tx.commit().await?;
 
-    Ok((order, order_items))
+    Ok((order, order_items, true))
 }
 
 #[cfg(test)]
@@ -292,5 +373,127 @@ mod tests {
 
         assert_eq!(from_status, None);
         assert_eq!(to_status, "pending");
+    }
+    #[sqlx::test]
+    async fn create_or_get_by_idempotency_key_creates_new_order_on_first_call(pool: PgPool) {
+        let customer_id = seed_customer(&pool).await;
+        let product_id = seed_product(&pool, "Phở bò", 50_000).await;
+        let key = Uuid::new_v4().to_string();
+
+        let (order, _, created) = create_or_get_by_idempotency_key(
+            &pool,
+            customer_id,
+            &key,
+            &[NewOrderItem {
+                product_id,
+                quantity: 1,
+            }],
+        )
+        .await
+        .unwrap();
+
+        assert!(created);
+        assert_eq!(order.total_cents, 50_000);
+    }
+
+    #[sqlx::test]
+    async fn create_or_get_by_idempotency_key_returns_same_order_on_retry(pool: PgPool) {
+        let customer_id = seed_customer(&pool).await;
+        let product_id = seed_product(&pool, "Phở bò", 50_000).await;
+        let key = Uuid::new_v4().to_string();
+        let items = vec![NewOrderItem {
+            product_id,
+            quantity: 1,
+        }];
+
+        let (first, _, first_created) =
+            create_or_get_by_idempotency_key(&pool, customer_id, &key, &items)
+                .await
+                .unwrap();
+        let (second, _, second_created) =
+            create_or_get_by_idempotency_key(&pool, customer_id, &key, &items)
+                .await
+                .unwrap();
+
+        assert_eq!(first.id, second.id);
+        assert!(first_created);
+        assert!(!second_created);
+
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM orders WHERE customer_id = $1")
+            .bind(customer_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[sqlx::test]
+    async fn create_or_get_ignores_different_items_on_retry_with_same_key(pool: PgPool) {
+        let customer_id = seed_customer(&pool).await;
+        let pho_id = seed_product(&pool, "Phở bò", 50_000).await;
+        let tra_id = seed_product(&pool, "Trà đá", 10_000).await;
+        let key = Uuid::new_v4().to_string();
+
+        let (first, _, _) = create_or_get_by_idempotency_key(
+            &pool,
+            customer_id,
+            &key,
+            &[NewOrderItem {
+                product_id: pho_id,
+                quantity: 1,
+            }],
+        )
+        .await
+        .unwrap();
+
+        // Gửi lại CÙNG key nhưng với danh sách món hoàn toàn khác
+        let (second, _, second_created) = create_or_get_by_idempotency_key(
+            &pool,
+            customer_id,
+            &key,
+            &[NewOrderItem {
+                product_id: tra_id,
+                quantity: 5,
+            }],
+        )
+        .await
+        .unwrap();
+
+        // Đơn trả về vẫn là đơn ĐẦU TIÊN — món mới gửi lên bị bỏ qua hoàn toàn
+        assert_eq!(first.id, second.id);
+        assert_eq!(second.total_cents, 50_000);
+        assert!(!second_created);
+    }
+
+    #[sqlx::test]
+    async fn create_or_get_handles_concurrent_requests_with_same_key(pool: PgPool) {
+        let customer_id = seed_customer(&pool).await;
+        let product_id = seed_product(&pool, "Phở bò", 50_000).await;
+        let key = Uuid::new_v4().to_string();
+        let items = vec![NewOrderItem {
+            product_id,
+            quantity: 1,
+        }];
+
+        let (result_a, result_b) = tokio::join!(
+            create_or_get_by_idempotency_key(&pool, customer_id, &key, &items),
+            create_or_get_by_idempotency_key(&pool, customer_id, &key, &items),
+        );
+
+        let (order_a, _, created_a) = result_a.unwrap();
+        let (order_b, _, created_b) = result_b.unwrap();
+
+        assert_eq!(order_a.id, order_b.id);
+        assert_ne!(
+            created_a, created_b,
+            "đúng một trong hai lệnh gọi phải là người tạo mới"
+        );
+
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM orders WHERE customer_id = $1")
+            .bind(customer_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
     }
 }
