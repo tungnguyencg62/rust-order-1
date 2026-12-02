@@ -1,4 +1,5 @@
 use axum::extract::{Path, Query};
+use axum::routing::patch;
 use axum::{
     Json, Router,
     extract::State,
@@ -11,6 +12,7 @@ use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::auth::{Merchant, RequireRole};
 use crate::{
     auth::AuthUser,
     error::AppError,
@@ -26,6 +28,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/v1/orders", post(create_order).get(list_orders))
         .route("/v1/orders/{order_id}", get(get_order))
+        .route("/v1/orders/{order_id}/status", patch(update_order_status))
 }
 
 #[derive(Deserialize)]
@@ -114,6 +117,27 @@ fn build_order_response(
             .collect(),
         created_at: order.created_at,
     }
+}
+#[derive(Deserialize)]
+struct UpdateOrderStatusRequest {
+    status: OrderStatus,
+}
+
+async fn update_order_status(
+    State(state): State<AppState>,
+    RequireRole { user, .. }: RequireRole<Merchant>,
+    Path(order_id): Path<Uuid>,
+    Json(body): Json<UpdateOrderStatusRequest>,
+) -> Result<Json<OrderResponse>, AppError> {
+    repository::profile::ensure_exists(&state.db, user.claims.sub).await?;
+
+    let order =
+        repository::order::update_status(&state.db, order_id, body.status, user.claims.sub).await?;
+    let (_, items) = repository::order::find_by_id(&state.db, order_id)
+        .await?
+        .ok_or_else(|| AppError::Internal("order vừa cập nhật lại không tìm thấy".to_string()))?;
+
+    Ok(Json(build_order_response(order, items)))
 }
 
 async fn create_order(
@@ -531,5 +555,130 @@ mod tests {
         let response = app.oneshot(request).await.unwrap();
 
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    async fn create_pending_order(app: &Router, product_id: Uuid, customer_token: &str) -> String {
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/orders")
+            .header("Authorization", format!("Bearer {customer_token}"))
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                serde_json::json!({ "items": [{ "product_id": product_id, "quantity": 1 }] })
+                    .to_string(),
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[sqlx::test]
+    async fn update_order_status_requires_merchant_role(pool: PgPool) {
+        let product_id = seed_product(&pool, "Phở bò", 50_000).await;
+        let app = crate::routes::router(test_state(pool).await);
+        let email = unique_test_email("test-status-customer");
+        let token = signup_and_login(&email, "TestPassword123!").await;
+        let order_id = create_pending_order(&app, product_id, &token).await;
+
+        let request = axum::http::Request::builder()
+            .method("PATCH")
+            .uri(format!("/v1/orders/{order_id}/status"))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/json")
+            .body(Body::from(r#"{"status":"confirmed"}"#))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[sqlx::test]
+    async fn merchant_can_confirm_pending_order(pool: PgPool) {
+        let product_id = seed_product(&pool, "Phở bò", 50_000).await;
+        let state = test_state(pool).await;
+        let secret = state.config.jwt_secret.clone();
+        let app = crate::routes::router(state);
+
+        let email = unique_test_email("test-status-flow");
+        let token = signup_and_login(&email, "TestPassword123!").await;
+        let order_id = create_pending_order(&app, product_id, &token).await;
+
+        let merchant_claims = crate::test_support::make_claims(
+            "authenticated",
+            serde_json::json!({"role":"merchant"}),
+            300,
+        );
+        let merchant_token = crate::test_support::sign(&merchant_claims, &secret);
+
+        let request = axum::http::Request::builder()
+            .method("PATCH")
+            .uri(format!("/v1/orders/{order_id}/status"))
+            .header("Authorization", format!("Bearer {merchant_token}"))
+            .header("Content-Type", "application/json")
+            .body(Body::from(r#"{"status":"confirmed"}"#))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[sqlx::test]
+    async fn merchant_cannot_skip_states(pool: PgPool) {
+        let product_id = seed_product(&pool, "Phở bò", 50_000).await;
+        let state = test_state(pool).await;
+        let secret = state.config.jwt_secret.clone();
+        let app = crate::routes::router(state);
+
+        let email = unique_test_email("test-status-skip");
+        let token = signup_and_login(&email, "TestPassword123!").await;
+        let order_id = create_pending_order(&app, product_id, &token).await;
+
+        let merchant_claims = crate::test_support::make_claims(
+            "authenticated",
+            serde_json::json!({"role":"merchant"}),
+            300,
+        );
+        let merchant_token = crate::test_support::sign(&merchant_claims, &secret);
+
+        let request = axum::http::Request::builder()
+            .method("PATCH")
+            .uri(format!("/v1/orders/{order_id}/status"))
+            .header("Authorization", format!("Bearer {merchant_token}"))
+            .header("Content-Type", "application/json")
+            .body(Body::from(r#"{"status":"delivering"}"#))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    #[sqlx::test]
+    async fn update_status_for_nonexistent_order_returns_404(pool: PgPool) {
+        let state = test_state(pool).await;
+        let secret = state.config.jwt_secret.clone();
+        let app = crate::routes::router(state);
+
+        let merchant_claims = crate::test_support::make_claims(
+            "authenticated",
+            serde_json::json!({"role":"merchant"}),
+            300,
+        );
+        let merchant_token = crate::test_support::sign(&merchant_claims, &secret);
+
+        let request = axum::http::Request::builder()
+            .method("PATCH")
+            .uri(format!("/v1/orders/{}/status", Uuid::new_v4()))
+            .header("Authorization", format!("Bearer {merchant_token}"))
+            .header("Content-Type", "application/json")
+            .body(Body::from(r#"{"status":"confirmed"}"#))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 }

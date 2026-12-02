@@ -243,6 +243,50 @@ pub async fn list_for_customer(
     Ok(orders)
 }
 
+pub async fn update_status(
+    pool: &PgPool,
+    order_id: Uuid,
+    to_status: OrderStatus,
+    actor_id: Uuid,
+) -> Result<Order, AppError> {
+    let mut tx = pool.begin().await?;
+
+    let current: Option<Order> = sqlx::query_as(
+        "SELECT id, customer_id, status, total_cents, created_at, updated_at
+         FROM orders WHERE id = $1 FOR UPDATE",
+    )
+    .bind(order_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let current =
+        current.ok_or_else(|| AppError::NotFound("đơn hàng không tồn tại".to_string()))?;
+
+    current.status.ensure_can_transition_to(to_status)?;
+
+    let updated: Order = sqlx::query_as(
+        "UPDATE orders SET status = $1, updated_at = now() WHERE id = $2
+         RETURNING id, customer_id, status, total_cents, created_at, updated_at",
+    )
+    .bind(to_status)
+    .bind(order_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO order_events (order_id, from_status, to_status, actor_id) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(order_id)
+    .bind(current.status)
+    .bind(to_status)
+    .bind(actor_id)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(updated)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -702,5 +746,158 @@ mod tests {
         assert_eq!(page2.len(), 1);
         assert_eq!(page2[0].id, order1.id);
         assert_ne!(page2[0].id, order3.id);
+    }
+
+    #[sqlx::test]
+    async fn update_status_succeeds_for_valid_transition(pool: PgPool) {
+        let customer_id = seed_customer(&pool).await;
+        let merchant_id = seed_customer(&pool).await; // profiles không phân biệt vai trò ở tầng DB
+        let product_id = seed_product(&pool, "Phở bò", 50_000).await;
+        let (order, _) = create(
+            &pool,
+            customer_id,
+            &[NewOrderItem {
+                product_id,
+                quantity: 1,
+            }],
+        )
+        .await
+        .unwrap();
+
+        let updated = update_status(&pool, order.id, OrderStatus::Confirmed, merchant_id)
+            .await
+            .unwrap();
+
+        assert_eq!(updated.status, OrderStatus::Confirmed);
+    }
+
+    #[sqlx::test]
+    async fn update_status_rejects_invalid_transition(pool: PgPool) {
+        let customer_id = seed_customer(&pool).await;
+        let merchant_id = seed_customer(&pool).await;
+        let product_id = seed_product(&pool, "Phở bò", 50_000).await;
+        let (order, _) = create(
+            &pool,
+            customer_id,
+            &[NewOrderItem {
+                product_id,
+                quantity: 1,
+            }],
+        )
+        .await
+        .unwrap();
+
+        let result = update_status(&pool, order.id, OrderStatus::Delivering, merchant_id).await;
+
+        assert!(matches!(result, Err(AppError::InvalidTransition(_))));
+
+        let status: OrderStatus = sqlx::query_scalar("SELECT status FROM orders WHERE id = $1")
+            .bind(order.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            status,
+            OrderStatus::Pending,
+            "transaction phải rollback, trạng thái không được đổi"
+        );
+    }
+
+    #[sqlx::test]
+    async fn update_status_returns_not_found_for_missing_order(pool: PgPool) {
+        // Không cần seed profile cho merchant_id ở đây: lookup order thất bại
+        // và hàm return sớm TRƯỚC khi chạm tới INSERT order_events — actor_id không bao giờ được dùng.
+        let merchant_id = Uuid::new_v4();
+        let result =
+            update_status(&pool, Uuid::new_v4(), OrderStatus::Confirmed, merchant_id).await;
+        assert!(matches!(result, Err(AppError::NotFound(_))));
+    }
+
+    #[sqlx::test]
+    async fn update_status_records_order_event_with_actor(pool: PgPool) {
+        let customer_id = seed_customer(&pool).await;
+        let merchant_id = seed_customer(&pool).await;
+        let product_id = seed_product(&pool, "Phở bò", 50_000).await;
+        let (order, _) = create(
+            &pool,
+            customer_id,
+            &[NewOrderItem {
+                product_id,
+                quantity: 1,
+            }],
+        )
+        .await
+        .unwrap();
+
+        update_status(&pool, order.id, OrderStatus::Confirmed, merchant_id)
+            .await
+            .unwrap();
+
+        let (from_status, to_status, actor_id): (Option<String>, String, Option<Uuid>) =
+            sqlx::query_as(
+                "SELECT from_status, to_status, actor_id FROM order_events
+         WHERE order_id = $1 ORDER BY created_at DESC LIMIT 1",
+            )
+            .bind(order.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(from_status, Some("pending".to_string()));
+        assert_eq!(to_status, "confirmed");
+        assert_eq!(actor_id, Some(merchant_id));
+    }
+
+    #[sqlx::test]
+    async fn concurrent_conflicting_transitions_are_serialized_safely(pool: PgPool) {
+        let customer_id = seed_customer(&pool).await;
+        let merchant_id = seed_customer(&pool).await;
+        let product_id = seed_product(&pool, "Phở bò", 50_000).await;
+
+        let (order, _) = create(
+            &pool,
+            customer_id,
+            &[NewOrderItem {
+                product_id,
+                quantity: 1,
+            }],
+        )
+        .await
+        .unwrap();
+        update_status(&pool, order.id, OrderStatus::Confirmed, merchant_id)
+            .await
+            .unwrap();
+
+        let (result_a, result_b) = tokio::join!(
+            update_status(&pool, order.id, OrderStatus::Preparing, merchant_id),
+            update_status(&pool, order.id, OrderStatus::Cancelled, merchant_id),
+        );
+
+        let success_count = [result_a.is_ok(), result_b.is_ok()]
+            .iter()
+            .filter(|&&ok| ok)
+            .count();
+        assert_eq!(
+            success_count, 1,
+            "đúng một trong hai request phải thành công"
+        );
+
+        if let Err(e) = &result_a {
+            assert!(matches!(e, AppError::InvalidTransition(_)));
+        }
+        if let Err(e) = &result_b {
+            assert!(matches!(e, AppError::InvalidTransition(_)));
+        }
+
+        let final_status: OrderStatus =
+            sqlx::query_scalar("SELECT status FROM orders WHERE id = $1")
+                .bind(order.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(matches!(
+            final_status,
+            OrderStatus::Preparing | OrderStatus::Cancelled
+        ));
     }
 }
