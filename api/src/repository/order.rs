@@ -123,6 +123,20 @@ async fn create_within_tx(
     .execute(&mut **tx)
     .await?;
 
+    insert_outbox_event(
+        tx,
+        "order",
+        order.id,
+        "order.created",
+        serde_json::json!({
+            "order_id": order.id,
+            "customer_id": order.customer_id,
+            "status": order.status,
+            "total_cents": order.total_cents,
+        }),
+    )
+    .await?;
+
     Ok((order, order_items))
 }
 
@@ -283,8 +297,43 @@ pub async fn update_status(
     .execute(&mut *tx)
     .await?;
 
+    insert_outbox_event(
+        &mut tx,
+        "order",
+        order_id,
+        "order.status_changed",
+        serde_json::json!({
+            "order_id": order_id,
+            "customer_id": current.customer_id,
+            "from_status": current.status,
+            "to_status": to_status,
+        }),
+    )
+    .await?;
+
     tx.commit().await?;
     Ok(updated)
+}
+
+async fn insert_outbox_event(
+    tx: &mut Transaction<'_, Postgres>,
+    aggregate_type: &str,
+    aggregate_id: Uuid,
+    event_type: &str,
+    payload: serde_json::Value,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "INSERT INTO outbox (aggregate_type, aggregate_id, event_type, payload) 
+    VALUES ($1, $2, $3, $4)",
+    )
+    .bind(aggregate_type)
+    .bind(aggregate_id)
+    .bind(event_type)
+    .bind(payload)
+    .execute(&mut **tx)
+    .await?;
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -899,5 +948,131 @@ mod tests {
             final_status,
             OrderStatus::Preparing | OrderStatus::Cancelled
         ));
+    }
+    async fn fetch_latest_outbox_event(
+        pool: &PgPool,
+        aggregate_id: Uuid,
+    ) -> (String, serde_json::Value) {
+        sqlx::query_as(
+        "SELECT event_type, payload FROM outbox WHERE aggregate_id = $1 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(aggregate_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn create_writes_order_created_outbox_event(pool: PgPool) {
+        let customer_id = seed_customer(&pool).await;
+        let product_id = seed_product(&pool, "Phở bò", 50_000).await;
+
+        let (order, _) = create(
+            &pool,
+            customer_id,
+            &[NewOrderItem {
+                product_id,
+                quantity: 2,
+            }],
+        )
+        .await
+        .unwrap();
+
+        let (event_type, payload) = fetch_latest_outbox_event(&pool, order.id).await;
+
+        assert_eq!(event_type, "order.created");
+        assert_eq!(payload["order_id"], order.id.to_string());
+        assert_eq!(payload["customer_id"], customer_id.to_string());
+        assert_eq!(payload["status"], "pending");
+        assert_eq!(payload["total_cents"], 100_000);
+    }
+
+    #[sqlx::test]
+    async fn update_status_writes_status_changed_outbox_event(pool: PgPool) {
+        let customer_id = seed_customer(&pool).await;
+        let merchant_id = seed_customer(&pool).await;
+        let product_id = seed_product(&pool, "Phở bò", 50_000).await;
+        let (order, _) = create(
+            &pool,
+            customer_id,
+            &[NewOrderItem {
+                product_id,
+                quantity: 1,
+            }],
+        )
+        .await
+        .unwrap();
+
+        update_status(&pool, order.id, OrderStatus::Confirmed, merchant_id)
+            .await
+            .unwrap();
+
+        let (event_type, payload) = fetch_latest_outbox_event(&pool, order.id).await;
+
+        assert_eq!(event_type, "order.status_changed");
+        assert_eq!(payload["from_status"], "pending");
+        assert_eq!(payload["to_status"], "confirmed");
+        assert_eq!(payload["customer_id"], customer_id.to_string());
+    }
+
+    #[sqlx::test]
+    async fn outbox_events_start_unprocessed(pool: PgPool) {
+        let customer_id = seed_customer(&pool).await;
+        let product_id = seed_product(&pool, "Phở bò", 50_000).await;
+        let (order, _) = create(
+            &pool,
+            customer_id,
+            &[NewOrderItem {
+                product_id,
+                quantity: 1,
+            }],
+        )
+        .await
+        .unwrap();
+
+        let processed_at: Option<chrono::DateTime<Utc>> =
+            sqlx::query_scalar("SELECT processed_at FROM outbox WHERE aggregate_id = $1")
+                .bind(order.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+
+        assert!(
+            processed_at.is_none(),
+            "outbox event mới phải chưa xử lý, để worker Phase 7 nhặt được"
+        );
+    }
+
+    #[sqlx::test]
+    async fn create_rolls_back_outbox_event_too_when_one_product_is_invalid(pool: PgPool) {
+        let customer_id = seed_customer(&pool).await;
+        let pho_id = seed_product(&pool, "Phở bò", 50_000).await;
+
+        let result = create(
+            &pool,
+            customer_id,
+            &[
+                NewOrderItem {
+                    product_id: pho_id,
+                    quantity: 1,
+                },
+                NewOrderItem {
+                    product_id: Uuid::new_v4(),
+                    quantity: 1,
+                },
+            ],
+        )
+        .await;
+        assert!(result.is_err());
+
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM outbox WHERE event_type = 'order.created'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            count, 0,
+            "outbox cũng phải rollback cùng order, không được sót dòng mồ côi"
+        );
     }
 }
