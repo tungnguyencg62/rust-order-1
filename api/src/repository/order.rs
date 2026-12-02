@@ -204,6 +204,45 @@ pub async fn find_by_id(
     Ok(Some((order, items)))
 }
 
+pub async fn list_for_customer(
+    pool: &PgPool,
+    customer_id: Uuid,
+    before: Option<(DateTime<Utc>, Uuid)>,
+    limit: i64,
+) -> Result<Vec<Order>, AppError> {
+    let orders: Vec<Order> = match before {
+        Some((created_at, id)) => {
+            sqlx::query_as(
+                "SELECT id, customer_id, status, total_cents, created_at, updated_at
+            FROM orders 
+            WHERE customer_id = $1 AND (created_at, id) < ($2, $3)
+            ORDER BY created_at DESC, id DESC
+            LIMIT $4",
+            )
+            .bind(customer_id)
+            .bind(created_at)
+            .bind(id)
+            .bind(limit)
+            .fetch_all(pool)
+            .await?
+        }
+        None => {
+            sqlx::query_as(
+                "SELECT id, customer_id, status, total_cents, created_at, updated_at
+            FROM orders
+            WHERE customer_id = $1
+            ORDER BY created_at DESC, id DESC
+            LIMIT $2",
+            )
+            .bind(customer_id)
+            .bind(limit)
+            .fetch_all(pool)
+            .await?
+        }
+    };
+    Ok(orders)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,5 +568,139 @@ mod tests {
         assert_eq!(found.id, created.id);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].quantity, 2);
+    }
+    #[sqlx::test]
+    async fn list_for_customer_orders_by_newest_first(pool: PgPool) {
+        let customer_id = seed_customer(&pool).await;
+        let product_id = seed_product(&pool, "Phở bò", 50_000).await;
+
+        let (first, _) = create(
+            &pool,
+            customer_id,
+            &[NewOrderItem {
+                product_id,
+                quantity: 1,
+            }],
+        )
+        .await
+        .unwrap();
+        let (second, _) = create(
+            &pool,
+            customer_id,
+            &[NewOrderItem {
+                product_id,
+                quantity: 1,
+            }],
+        )
+        .await
+        .unwrap();
+
+        let page = list_for_customer(&pool, customer_id, None, 10)
+            .await
+            .unwrap();
+
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0].id, second.id, "đơn mới nhất phải đứng đầu");
+        assert_eq!(page[1].id, first.id);
+    }
+
+    #[sqlx::test]
+    async fn list_for_customer_paginates_without_gaps_or_duplicates(pool: PgPool) {
+        let customer_id = seed_customer(&pool).await;
+        let product_id = seed_product(&pool, "Phở bò", 50_000).await;
+
+        let mut created_ids = Vec::new();
+        for _ in 0..5 {
+            let (order, _) = create(
+                &pool,
+                customer_id,
+                &[NewOrderItem {
+                    product_id,
+                    quantity: 1,
+                }],
+            )
+            .await
+            .unwrap();
+            created_ids.push(order.id);
+        }
+
+        let mut seen = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = list_for_customer(&pool, customer_id, cursor, 2)
+                .await
+                .unwrap();
+            if page.is_empty() {
+                break;
+            }
+            for order in &page {
+                seen.push(order.id);
+            }
+            let last = page.last().unwrap();
+            cursor = Some((last.created_at, last.id));
+        }
+
+        seen.sort();
+        let mut expected = created_ids.clone();
+        expected.sort();
+        assert_eq!(
+            seen, expected,
+            "phân trang hết toàn bộ phải thu được đúng và đủ, không thiếu không thừa"
+        );
+    }
+
+    #[sqlx::test]
+    async fn new_order_inserted_mid_pagination_does_not_disturb_existing_cursor(pool: PgPool) {
+        let customer_id = seed_customer(&pool).await;
+        let product_id = seed_product(&pool, "Phở bò", 50_000).await;
+
+        let (order1, _) = create(
+            &pool,
+            customer_id,
+            &[NewOrderItem {
+                product_id,
+                quantity: 1,
+            }],
+        )
+        .await
+        .unwrap();
+        let (order2, _) = create(
+            &pool,
+            customer_id,
+            &[NewOrderItem {
+                product_id,
+                quantity: 1,
+            }],
+        )
+        .await
+        .unwrap();
+
+        // Trang 1: lấy đơn mới nhất (order2)
+        let page1 = list_for_customer(&pool, customer_id, None, 1)
+            .await
+            .unwrap();
+        assert_eq!(page1[0].id, order2.id);
+        let cursor = (page1[0].created_at, page1[0].id);
+
+        // MỘT ĐƠN MỚI xuất hiện NGAY LÚC NÀY, trước khi khách xin trang 2
+        let (order3, _) = create(
+            &pool,
+            customer_id,
+            &[NewOrderItem {
+                product_id,
+                quantity: 1,
+            }],
+        )
+        .await
+        .unwrap();
+
+        // Trang 2: phải là order1 — KHÔNG lặp lại order2, KHÔNG nhảy vào order3
+        let page2 = list_for_customer(&pool, customer_id, Some(cursor), 1)
+            .await
+            .unwrap();
+
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2[0].id, order1.id);
+        assert_ne!(page2[0].id, order3.id);
     }
 }

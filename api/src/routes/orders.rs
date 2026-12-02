@@ -1,9 +1,12 @@
+use axum::extract::{Path, Query};
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::State,
     http::HeaderMap,
     routing::{get, post},
 };
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use chrono::{DateTime, Utc};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -21,7 +24,7 @@ use crate::{
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/v1/orders", post(create_order))
+        .route("/v1/orders", post(create_order).get(list_orders))
         .route("/v1/orders/{order_id}", get(get_order))
 }
 
@@ -51,6 +54,45 @@ struct OrderResponse {
     total_cents: i32,
     items: Vec<OrderItemResponse>,
     created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Cursor {
+    created_at: DateTime<Utc>,
+    id: Uuid,
+}
+
+fn encode_cursor(created_at: DateTime<Utc>, id: Uuid) -> String {
+    let json = serde_json::to_vec(&Cursor { created_at, id }).unwrap();
+    URL_SAFE_NO_PAD.encode(json)
+}
+
+fn decode_cursor(raw: &str) -> Result<Cursor, AppError> {
+    let bytes = URL_SAFE_NO_PAD
+        .decode(raw)
+        .map_err(|_| AppError::BadRequest("cursor không hợp lệ".to_string()))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|_| AppError::BadRequest("cursor không hợp lệ".to_string()))
+}
+
+#[derive(Deserialize)]
+struct ListOrdersQuery {
+    cursor: Option<String>,
+    limit: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct OrderSummaryResponse {
+    id: Uuid,
+    status: OrderStatus,
+    total_cents: i32,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Serialize)]
+struct ListOrdersResponse {
+    items: Vec<OrderSummaryResponse>,
+    next_cursor: Option<String>,
 }
 
 fn build_order_response(
@@ -120,6 +162,39 @@ async fn get_order(
         .filter(|(order, _)| order.customer_id == claims.sub)
         .ok_or_else(|| AppError::NotFound("đơn hàng không tồn tại".to_string()))?;
     Ok(Json(build_order_response(order, items)))
+}
+
+async fn list_orders(
+    State(state): State<AppState>,
+    AuthUser { claims, .. }: AuthUser,
+    Query(query): Query<ListOrdersQuery>,
+) -> Result<Json<ListOrdersResponse>, AppError> {
+    let limit = query.limit.unwrap_or(20).clamp(1, 100);
+
+    let cursor: Option<Cursor> = query.cursor.as_deref().map(decode_cursor).transpose()?;
+    let before = cursor.map(|c| (c.created_at, c.id));
+
+    let mut orders =
+        repository::order::list_for_customer(&state.db, claims.sub, before, limit + 1).await?;
+
+    let next_cursor = if orders.len() as i64 > limit {
+        orders.truncate(limit as usize);
+        orders.last().map(|o| encode_cursor(o.created_at, o.id))
+    } else {
+        None
+    };
+
+    let items = orders
+        .into_iter()
+        .map(|o| OrderSummaryResponse {
+            id: o.id,
+            status: o.status,
+            total_cents: o.total_cents,
+            created_at: o.created_at,
+        })
+        .collect();
+
+    Ok(Json(ListOrdersResponse { items, next_cursor }))
 }
 
 #[cfg(test)]
@@ -351,5 +426,110 @@ mod tests {
             not_owned_body, missing_body,
             "response của 'không phải chủ' và 'không tồn tại' phải giống hệt nhau từng byte"
         );
+    }
+
+    #[sqlx::test]
+    async fn list_orders_only_returns_own_orders(pool: PgPool) {
+        let product_id = seed_product(&pool, "Phở bò", 50_000).await;
+        let app = crate::routes::router(test_state(pool).await);
+
+        let email_a = unique_test_email("test-list-a");
+        let token_a = signup_and_login(&email_a, "TestPassword123!").await;
+        let email_b = unique_test_email("test-list-b");
+        let token_b = signup_and_login(&email_b, "TestPassword123!").await;
+
+        let create_request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/orders")
+            .header("Authorization", format!("Bearer {token_a}"))
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                serde_json::json!({ "items": [{ "product_id": product_id, "quantity": 1 }] })
+                    .to_string(),
+            ))
+            .unwrap();
+        app.clone().oneshot(create_request).await.unwrap();
+
+        let list_request = axum::http::Request::builder()
+            .uri("/v1/orders")
+            .header("Authorization", format!("Bearer {token_b}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(list_request).await.unwrap();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+        assert_eq!(
+            json["items"].as_array().unwrap().len(),
+            0,
+            "B không được thấy đơn của A"
+        );
+    }
+
+    #[sqlx::test]
+    async fn list_orders_paginates_with_next_cursor(pool: PgPool) {
+        let product_id = seed_product(&pool, "Phở bò", 50_000).await;
+        let app = crate::routes::router(test_state(pool).await);
+        let email = unique_test_email("test-list-paginate");
+        let token = signup_and_login(&email, "TestPassword123!").await;
+
+        for _ in 0..3 {
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/orders")
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Idempotency-Key", Uuid::new_v4().to_string())
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "items": [{ "product_id": product_id, "quantity": 1 }] })
+                        .to_string(),
+                ))
+                .unwrap();
+            app.clone().oneshot(request).await.unwrap();
+        }
+
+        let page1_request = axum::http::Request::builder()
+            .uri("/v1/orders?limit=2")
+            .header("Authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(page1_request).await.unwrap();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let page1: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+        assert_eq!(page1["items"].as_array().unwrap().len(), 2);
+        let next_cursor = page1["next_cursor"].as_str().unwrap();
+
+        let page2_request = axum::http::Request::builder()
+            .uri(format!("/v1/orders?limit=2&cursor={next_cursor}"))
+            .header("Authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(page2_request).await.unwrap();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let page2: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+        assert_eq!(page2["items"].as_array().unwrap().len(), 1);
+        assert!(
+            page2["next_cursor"].is_null(),
+            "trang cuối phải có next_cursor = null"
+        );
+    }
+
+    #[sqlx::test]
+    async fn list_orders_rejects_garbage_cursor(pool: PgPool) {
+        let app = crate::routes::router(test_state(pool).await);
+        let email = unique_test_email("test-list-bad-cursor");
+        let token = signup_and_login(&email, "TestPassword123!").await;
+
+        let request = axum::http::Request::builder()
+            .uri("/v1/orders?cursor=khong-phai-base64-hop-le-!!!")
+            .header("Authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 }
