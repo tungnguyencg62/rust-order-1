@@ -257,6 +257,63 @@ pub async fn list_for_customer(
     Ok(orders)
 }
 
+// pub async fn update_status(
+//     pool: &PgPool,
+//     order_id: Uuid,
+//     to_status: OrderStatus,
+//     actor_id: Uuid,
+// ) -> Result<Order, AppError> {
+//     let mut tx = pool.begin().await?;
+
+//     let current: Option<Order> = sqlx::query_as(
+//         "SELECT id, customer_id, status, total_cents, created_at, updated_at
+//          FROM orders WHERE id = $1 FOR UPDATE",
+//     )
+//     .bind(order_id)
+//     .fetch_optional(&mut *tx)
+//     .await?;
+
+//     let current =
+//         current.ok_or_else(|| AppError::NotFound("đơn hàng không tồn tại".to_string()))?;
+
+//     current.status.ensure_can_transition_to(to_status)?;
+
+//     let updated: Order = sqlx::query_as(
+//         "UPDATE orders SET status = $1, updated_at = now() WHERE id = $2
+//          RETURNING id, customer_id, status, total_cents, created_at, updated_at",
+//     )
+//     .bind(to_status)
+//     .bind(order_id)
+//     .fetch_one(&mut *tx)
+//     .await?;
+
+//     sqlx::query(
+//         "INSERT INTO order_events (order_id, from_status, to_status, actor_id) VALUES ($1, $2, $3, $4)",
+//     )
+//     .bind(order_id)
+//     .bind(current.status)
+//     .bind(to_status)
+//     .bind(actor_id)
+//     .execute(&mut *tx)
+//     .await?;
+
+//     insert_outbox_event(
+//         &mut tx,
+//         "order",
+//         order_id,
+//         "order.status_changed",
+//         serde_json::json!({
+//             "order_id": order_id,
+//             "customer_id": current.customer_id,
+//             "from_status": current.status,
+//             "to_status": to_status,
+//         }),
+//     )
+//     .await?;
+
+//     tx.commit().await?;
+//     Ok(updated)
+// }
 pub async fn update_status(
     pool: &PgPool,
     order_id: Uuid,
@@ -264,18 +321,47 @@ pub async fn update_status(
     actor_id: Uuid,
 ) -> Result<Order, AppError> {
     let mut tx = pool.begin().await?;
+    let current = lock_order(&mut tx, order_id).await?;
+    let updated = apply_transition(&mut tx, &current, to_status, actor_id).await?;
+    tx.commit().await?;
+    Ok(updated)
+}
 
+pub async fn cancel_by_customer(
+    pool: &PgPool,
+    order_id: Uuid,
+    customer_id: Uuid,
+) -> Result<Order, AppError> {
+    let mut tx = pool.begin().await?;
+    let current = lock_order(&mut tx, order_id).await?;
+
+    if current.customer_id != customer_id {
+        return Err(AppError::NotFound("đơn hàng không tồn tại".to_string()));
+    }
+
+    let updated = apply_transition(&mut tx, &current, OrderStatus::Cancelled, customer_id).await?;
+    tx.commit().await?;
+    Ok(updated)
+}
+
+async fn lock_order(tx: &mut Transaction<'_, Postgres>, order_id: Uuid) -> Result<Order, AppError> {
     let current: Option<Order> = sqlx::query_as(
         "SELECT id, customer_id, status, total_cents, created_at, updated_at
          FROM orders WHERE id = $1 FOR UPDATE",
     )
     .bind(order_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
 
-    let current =
-        current.ok_or_else(|| AppError::NotFound("đơn hàng không tồn tại".to_string()))?;
+    current.ok_or_else(|| AppError::NotFound("đơn hàng không tồn tại".to_string()))
+}
 
+async fn apply_transition(
+    tx: &mut Transaction<'_, Postgres>,
+    current: &Order,
+    to_status: OrderStatus,
+    actor_id: Uuid,
+) -> Result<Order, AppError> {
     current.status.ensure_can_transition_to(to_status)?;
 
     let updated: Order = sqlx::query_as(
@@ -283,27 +369,27 @@ pub async fn update_status(
          RETURNING id, customer_id, status, total_cents, created_at, updated_at",
     )
     .bind(to_status)
-    .bind(order_id)
-    .fetch_one(&mut *tx)
+    .bind(current.id)
+    .fetch_one(&mut **tx)
     .await?;
 
     sqlx::query(
         "INSERT INTO order_events (order_id, from_status, to_status, actor_id) VALUES ($1, $2, $3, $4)",
     )
-    .bind(order_id)
+    .bind(current.id)
     .bind(current.status)
     .bind(to_status)
     .bind(actor_id)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
 
     insert_outbox_event(
-        &mut tx,
+        tx,
         "order",
-        order_id,
+        current.id,
         "order.status_changed",
         serde_json::json!({
-            "order_id": order_id,
+            "order_id": current.id,
             "customer_id": current.customer_id,
             "from_status": current.status,
             "to_status": to_status,
@@ -311,7 +397,6 @@ pub async fn update_status(
     )
     .await?;
 
-    tx.commit().await?;
     Ok(updated)
 }
 
@@ -1074,5 +1159,155 @@ mod tests {
             count, 0,
             "outbox cũng phải rollback cùng order, không được sót dòng mồ côi"
         );
+    }
+    #[sqlx::test]
+    async fn cancel_by_customer_succeeds_for_pending_order(pool: PgPool) {
+        let customer_id = seed_customer(&pool).await;
+        let product_id = seed_product(&pool, "Phở bò", 50_000).await;
+        let (order, _) = create(
+            &pool,
+            customer_id,
+            &[NewOrderItem {
+                product_id,
+                quantity: 1,
+            }],
+        )
+        .await
+        .unwrap();
+
+        let cancelled = cancel_by_customer(&pool, order.id, customer_id)
+            .await
+            .unwrap();
+
+        assert_eq!(cancelled.status, OrderStatus::Cancelled);
+    }
+
+    #[sqlx::test]
+    async fn cancel_by_customer_succeeds_for_confirmed_order(pool: PgPool) {
+        let customer_id = seed_customer(&pool).await;
+        let merchant_id = seed_customer(&pool).await;
+        let product_id = seed_product(&pool, "Phở bò", 50_000).await;
+        let (order, _) = create(
+            &pool,
+            customer_id,
+            &[NewOrderItem {
+                product_id,
+                quantity: 1,
+            }],
+        )
+        .await
+        .unwrap();
+        update_status(&pool, order.id, OrderStatus::Confirmed, merchant_id)
+            .await
+            .unwrap();
+
+        let cancelled = cancel_by_customer(&pool, order.id, customer_id)
+            .await
+            .unwrap();
+
+        assert_eq!(cancelled.status, OrderStatus::Cancelled);
+    }
+
+    #[sqlx::test]
+    async fn cancel_by_customer_rejects_non_owner(pool: PgPool) {
+        let customer_id = seed_customer(&pool).await;
+        let stranger_id = seed_customer(&pool).await;
+        let product_id = seed_product(&pool, "Phở bò", 50_000).await;
+        let (order, _) = create(
+            &pool,
+            customer_id,
+            &[NewOrderItem {
+                product_id,
+                quantity: 1,
+            }],
+        )
+        .await
+        .unwrap();
+
+        let result = cancel_by_customer(&pool, order.id, stranger_id).await;
+
+        assert!(matches!(result, Err(AppError::NotFound(_))));
+
+        let status: OrderStatus = sqlx::query_scalar("SELECT status FROM orders WHERE id = $1")
+            .bind(order.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            status,
+            OrderStatus::Pending,
+            "đơn không được đổi trạng thái khi bị từ chối"
+        );
+    }
+
+    #[sqlx::test]
+    async fn cancel_by_customer_rejects_already_preparing_order(pool: PgPool) {
+        let customer_id = seed_customer(&pool).await;
+        let merchant_id = seed_customer(&pool).await;
+        let product_id = seed_product(&pool, "Phở bò", 50_000).await;
+        let (order, _) = create(
+            &pool,
+            customer_id,
+            &[NewOrderItem {
+                product_id,
+                quantity: 1,
+            }],
+        )
+        .await
+        .unwrap();
+        update_status(&pool, order.id, OrderStatus::Confirmed, merchant_id)
+            .await
+            .unwrap();
+        update_status(&pool, order.id, OrderStatus::Preparing, merchant_id)
+            .await
+            .unwrap();
+
+        let result = cancel_by_customer(&pool, order.id, customer_id).await;
+
+        assert!(matches!(result, Err(AppError::InvalidTransition(_))));
+    }
+
+    #[sqlx::test]
+    async fn cancel_by_customer_returns_not_found_for_missing_order(pool: PgPool) {
+        let customer_id = seed_customer(&pool).await;
+        let result = cancel_by_customer(&pool, Uuid::new_v4(), customer_id).await;
+        assert!(matches!(result, Err(AppError::NotFound(_))));
+    }
+
+    #[sqlx::test]
+    async fn cancel_by_customer_writes_outbox_event_with_customer_as_actor(pool: PgPool) {
+        let customer_id = seed_customer(&pool).await;
+        let product_id = seed_product(&pool, "Phở bò", 50_000).await;
+        let (order, _) = create(
+            &pool,
+            customer_id,
+            &[NewOrderItem {
+                product_id,
+                quantity: 1,
+            }],
+        )
+        .await
+        .unwrap();
+
+        cancel_by_customer(&pool, order.id, customer_id)
+            .await
+            .unwrap();
+
+        let (from_status, to_status, actor_id): (Option<String>, String, Option<Uuid>) =
+            sqlx::query_as(
+                "SELECT from_status, to_status, actor_id FROM order_events
+         WHERE order_id = $1 ORDER BY created_at DESC LIMIT 1",
+            )
+            .bind(order.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(from_status, Some("pending".to_string()));
+        assert_eq!(to_status, "cancelled");
+        assert_eq!(actor_id, Some(customer_id));
+
+        let (event_type, _) = fetch_latest_outbox_event(&pool, order.id).await;
+        assert_eq!(event_type, "order.status_changed");
     }
 }

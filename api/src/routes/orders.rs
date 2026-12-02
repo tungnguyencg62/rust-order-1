@@ -29,6 +29,7 @@ pub fn router() -> Router<AppState> {
         .route("/v1/orders", post(create_order).get(list_orders))
         .route("/v1/orders/{order_id}", get(get_order))
         .route("/v1/orders/{order_id}/status", patch(update_order_status))
+        .route("/v1/orders/{order_id}/cancel", post(cancel_order))
 }
 
 #[derive(Deserialize)]
@@ -219,6 +220,19 @@ async fn list_orders(
         .collect();
 
     Ok(Json(ListOrdersResponse { items, next_cursor }))
+}
+
+async fn cancel_order(
+    State(state): State<AppState>,
+    AuthUser { claims, .. }: AuthUser,
+    Path(order_id): Path<Uuid>,
+) -> Result<Json<OrderResponse>, AppError> {
+    let order = repository::order::cancel_by_customer(&state.db, order_id, claims.sub).await?;
+    let (_, items) = repository::order::find_by_id(&state.db, order_id)
+        .await?
+        .ok_or_else(|| AppError::Internal("order vừa hủy lại không tìm thấy".to_string()))?;
+
+    Ok(Json(build_order_response(order, items)))
 }
 
 #[cfg(test)]
@@ -680,5 +694,112 @@ mod tests {
         let response = app.oneshot(request).await.unwrap();
 
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    #[sqlx::test]
+    async fn cancel_order_requires_authentication(pool: PgPool) {
+        let app = crate::routes::router(test_state(pool).await);
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/v1/orders/{}/cancel", Uuid::new_v4()))
+            .body(Body::empty())
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[sqlx::test]
+    async fn owner_can_cancel_pending_order(pool: PgPool) {
+        let product_id = seed_product(&pool, "Phở bò", 50_000).await;
+        let app = crate::routes::router(test_state(pool).await);
+        let email = unique_test_email("test-cancel-owner");
+        let token = signup_and_login(&email, "TestPassword123!").await;
+        let order_id = create_pending_order(&app, product_id, &token).await;
+
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/v1/orders/{order_id}/cancel"))
+            .header("Authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["status"], "cancelled");
+    }
+
+    #[sqlx::test]
+    async fn cancel_returns_identical_404_for_missing_and_not_owned(pool: PgPool) {
+        let product_id = seed_product(&pool, "Phở bò", 50_000).await;
+        let app = crate::routes::router(test_state(pool).await);
+
+        let owner_email = unique_test_email("test-cancel-owner2");
+        let owner_token = signup_and_login(&owner_email, "TestPassword123!").await;
+        let stranger_email = unique_test_email("test-cancel-stranger");
+        let stranger_token = signup_and_login(&stranger_email, "TestPassword123!").await;
+        let order_id = create_pending_order(&app, product_id, &owner_token).await;
+
+        let not_owned_request = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/v1/orders/{order_id}/cancel"))
+            .header("Authorization", format!("Bearer {stranger_token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(not_owned_request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let not_owned_body = response.into_body().collect().await.unwrap().to_bytes();
+
+        let missing_request = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/v1/orders/{}/cancel", Uuid::new_v4()))
+            .header("Authorization", format!("Bearer {stranger_token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(missing_request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let missing_body = response.into_body().collect().await.unwrap().to_bytes();
+
+        assert_eq!(not_owned_body, missing_body);
+    }
+
+    #[sqlx::test]
+    async fn cancel_rejects_order_already_preparing(pool: PgPool) {
+        let product_id = seed_product(&pool, "Phở bò", 50_000).await;
+        let state = test_state(pool).await;
+        let secret = state.config.jwt_secret.clone();
+        let app = crate::routes::router(state);
+
+        let email = unique_test_email("test-cancel-preparing");
+        let token = signup_and_login(&email, "TestPassword123!").await;
+        let order_id = create_pending_order(&app, product_id, &token).await;
+
+        let merchant_claims = crate::test_support::make_claims(
+            "authenticated",
+            serde_json::json!({"role":"merchant"}),
+            300,
+        );
+        let merchant_token = crate::test_support::sign(&merchant_claims, &secret);
+        for target in ["confirmed", "preparing"] {
+            let request = axum::http::Request::builder()
+                .method("PATCH")
+                .uri(format!("/v1/orders/{order_id}/status"))
+                .header("Authorization", format!("Bearer {merchant_token}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(format!(r#"{{"status":"{target}"}}"#)))
+                .unwrap();
+            app.clone().oneshot(request).await.unwrap();
+        }
+
+        let cancel_request = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/v1/orders/{order_id}/cancel"))
+            .header("Authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(cancel_request).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::CONFLICT);
     }
 }
