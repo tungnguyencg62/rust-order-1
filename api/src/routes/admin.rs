@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::{
     auth::{Admin, MAX_TOKEN_LIFETIME_SECS, RequireRole},
+    centrifugo,
     error::AppError,
     state::AppState,
 };
@@ -28,6 +29,17 @@ async fn ban_user(
         .revocation
         .revoke_user(user_id, MAX_TOKEN_LIFETIME_SECS)
         .await?;
+    if let Err(e) = state
+        .centrifugo
+        .disconnect_user(
+            &user_id.to_string(),
+            centrifugo::DISCONNECT_CODE_BANNED,
+            "banned",
+        )
+        .await
+    {
+        tracing::warn!("failed to disconnect centrifugo session for banned user {user_id}: {e}");
+    }
     let service_token = mint_service_role_token(&state.config.jwt_secret)?;
 
     let client = reqwest::Client::new();

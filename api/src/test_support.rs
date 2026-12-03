@@ -155,9 +155,17 @@ pub(crate) fn test_state_with_revocation(
             jwt_secret: std::env::var("JWT_SECRET")
                 .expect("thiếu JWT_SECRET — đã `source api/.env` chưa?"),
             redis_url: String::new(),
+            centrifugo_api_url: "http://127.0.0.1:0".to_string(),
+            centrifugo_api_key: "unused-in-this-test".to_string(),
+            centrifugo_client_token_secret: "test-centrifugo-secret-at-least-32-bytes-long"
+                .to_string(),
         }),
         db: pool,
         revocation,
+        centrifugo: std::sync::Arc::new(crate::centrifugo::CentrifugoClient::new_for_test(
+            "http://127.0.0.1:0",
+            "unused-in-this-test",
+        )),
     }
 }
 
@@ -171,6 +179,16 @@ pub(crate) async fn test_state(pool: sqlx::PgPool) -> crate::state::AppState {
         std::sync::Arc::new(crate::cache::RedisRevocationStore::new(redis_conn));
 
     test_state_with_revocation(pool, revocation)
+}
+pub(crate) async fn test_state_with_centrifugo(
+    pool: sqlx::PgPool,
+    base_url: &str,
+) -> crate::state::AppState {
+    let mut state = test_state(pool).await;
+    state.centrifugo = std::sync::Arc::new(crate::centrifugo::CentrifugoClient::new_for_test(
+        base_url, "test-key",
+    ));
+    state
 }
 
 pub(crate) fn parts_with_auth_header(value: Option<&str>) -> axum::http::request::Parts {

@@ -6,6 +6,7 @@ mod misc;
 mod orders;
 mod products;
 mod ready;
+mod realtime;
 
 use crate::state::AppState;
 use axum::Router;
@@ -21,6 +22,7 @@ pub fn router(state: AppState) -> Router {
         .merge(admin::router())
         .merge(products::router())
         .merge(orders::router())
+        .merge(realtime::router())
         .with_state(state)
         .layer(TraceLayer::new_for_http())
 }

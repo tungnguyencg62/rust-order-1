@@ -7,6 +7,9 @@ pub struct Config {
     pub database_url: String,
     pub jwt_secret: String,
     pub redis_url: String,
+    pub centrifugo_api_url: String,
+    pub centrifugo_api_key: String,
+    pub centrifugo_client_token_secret: String,
 }
 
 impl fmt::Debug for Config {
@@ -16,6 +19,9 @@ impl fmt::Debug for Config {
             .field("database_url", &"<redacted>")
             .field("jwt_secret", &"<redacted>")
             .field("redis_url", &"<redacted>")
+            .field("centrifugo_api_url", &"<redacted>")
+            .field("centrifugo_api_key", &"<redacted>")
+            .field("centrifugo_client_token_secret", &"<redacted>")
             .finish()
     }
 }
@@ -34,10 +40,25 @@ pub fn load() -> Result<Config, AppError> {
 
     let redis_url = env::var("REDIS_URL")
         .map_err(|_| AppError::Config("thiếu biến REDIS_URL trong môi trường".to_string()))?;
+    let centrifugo_api_url = env::var("CENTRIFUGO_API_URL").map_err(|_| {
+        AppError::Config("thiếu biến CENTRIFUGO_API_URL trong môi trường".to_string())
+    })?;
+    let centrifugo_api_key = env::var("CENTRIFUGO_API_KEY").map_err(|_| {
+        AppError::Config("thiếu biến CENTRIFUGO_API_KEY trong môi trường".to_string())
+    })?;
+    let centrifugo_client_token_secret =
+        env::var("CENTRIFUGO_CLIENT_TOKEN_SECRET").map_err(|_| {
+            AppError::Config(
+                "thiếu biến CENTRIFUGO_CLIENT_TOKEN_SECRET trong môi trường".to_string(),
+            )
+        })?;
     Ok(Config {
         port,
         database_url,
         jwt_secret,
         redis_url,
+        centrifugo_api_url,
+        centrifugo_api_key,
+        centrifugo_client_token_secret,
     })
 }

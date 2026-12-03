@@ -5,7 +5,7 @@ use axum::{
 };
 use reqwest::StatusCode;
 
-use crate::{auth::AuthUser, error::AppError, state::AppState};
+use crate::{auth::AuthUser, centrifugo, error::AppError, state::AppState};
 
 pub fn router() -> Router<AppState> {
     Router::new().route("/v1/auth/logout", post(logout))
@@ -20,6 +20,17 @@ async fn logout(
         .revoke_session(claims.session_id, claims.remaining_ttl_secs())
         .await?;
 
+    if let Err(e) = state
+        .centrifugo
+        .disconnect_user(
+            &claims.sub.to_string(),
+            centrifugo::DISCONNECT_CODE_LOGGED_OUT,
+            "logged out",
+        )
+        .await
+    {
+        tracing::warn!("failed to disconnect centrifugo session on logout: {e}");
+    }
     let client = reqwest::Client::new();
 
     let resp = client

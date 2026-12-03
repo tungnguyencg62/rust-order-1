@@ -257,63 +257,6 @@ pub async fn list_for_customer(
     Ok(orders)
 }
 
-// pub async fn update_status(
-//     pool: &PgPool,
-//     order_id: Uuid,
-//     to_status: OrderStatus,
-//     actor_id: Uuid,
-// ) -> Result<Order, AppError> {
-//     let mut tx = pool.begin().await?;
-
-//     let current: Option<Order> = sqlx::query_as(
-//         "SELECT id, customer_id, status, total_cents, created_at, updated_at
-//          FROM orders WHERE id = $1 FOR UPDATE",
-//     )
-//     .bind(order_id)
-//     .fetch_optional(&mut *tx)
-//     .await?;
-
-//     let current =
-//         current.ok_or_else(|| AppError::NotFound("đơn hàng không tồn tại".to_string()))?;
-
-//     current.status.ensure_can_transition_to(to_status)?;
-
-//     let updated: Order = sqlx::query_as(
-//         "UPDATE orders SET status = $1, updated_at = now() WHERE id = $2
-//          RETURNING id, customer_id, status, total_cents, created_at, updated_at",
-//     )
-//     .bind(to_status)
-//     .bind(order_id)
-//     .fetch_one(&mut *tx)
-//     .await?;
-
-//     sqlx::query(
-//         "INSERT INTO order_events (order_id, from_status, to_status, actor_id) VALUES ($1, $2, $3, $4)",
-//     )
-//     .bind(order_id)
-//     .bind(current.status)
-//     .bind(to_status)
-//     .bind(actor_id)
-//     .execute(&mut *tx)
-//     .await?;
-
-//     insert_outbox_event(
-//         &mut tx,
-//         "order",
-//         order_id,
-//         "order.status_changed",
-//         serde_json::json!({
-//             "order_id": order_id,
-//             "customer_id": current.customer_id,
-//             "from_status": current.status,
-//             "to_status": to_status,
-//         }),
-//     )
-//     .await?;
-
-//     tx.commit().await?;
-//     Ok(updated)
-// }
 pub async fn update_status(
     pool: &PgPool,
     order_id: Uuid,

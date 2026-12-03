@@ -1,9 +1,11 @@
 mod auth;
 mod cache;
+mod centrifugo;
 mod config;
 mod db;
 mod error;
 mod order_status;
+mod outbox_worker;
 mod repository;
 mod routes;
 mod shutdown;
@@ -11,6 +13,8 @@ mod state;
 
 use state::AppState;
 use std::sync::Arc;
+
+use crate::centrifugo::CentrifugoClient;
 
 #[cfg(test)]
 mod test_support;
@@ -64,11 +68,14 @@ async fn main() {
     let revocation: Arc<dyn cache::RevocationStore> =
         Arc::new(cache::RedisRevocationStore::new(redis_conn));
 
+    let centrifugo = Arc::new(CentrifugoClient::new(&config));
+
     let port = config.port;
     let state = AppState {
         config: Arc::new(config),
         db: pool,
         revocation: revocation,
+        centrifugo,
     };
 
     let app = routes::router(state);
